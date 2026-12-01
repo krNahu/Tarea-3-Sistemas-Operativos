@@ -185,3 +185,234 @@ void Simulator::liberar(const Archivo& a) {
         ++bloques_libres_;
     }
 }
+
+InfoHuecos Simulator::medir_fragmentacion() const {
+    InfoHuecos r;
+    long long corrida = 0;
+    for (long long i = 0; i <= total_bloques_; ++i) {
+        const bool libre = (i < total_bloques_) && bloques_[i].tipo == TipoBloque::LIBRE;
+        if (libre) {
+            ++corrida;
+            ++r.libres;
+        } else if (corrida > 0) {
+            ++r.huecos;
+            r.mayor = max(r.mayor, corrida);
+            corrida = 0;
+        }
+    }
+    if (r.libres > 0) r.fragmentacion = 100.0 * (1.0 - static_cast<double>(r.mayor) / static_cast<double>(r.libres));
+    return r;
+}
+
+void Simulator::registrar_fragmentacion() {
+    const InfoHuecos f = medir_fragmentacion();
+    frag_suma_ += f.fragmentacion;
+    ++frag_muestras_;
+    cout << "           Fragmentación externa: " << f.fragmentacion << "% (huecos libres: " << f.huecos
+            << ", mayor hueco: " << f.mayor << " bloques, libres: " << f.libres << ")" << endl;
+}
+
+void Simulator::evento_crear(long long t) {
+    Archivo a;
+    a.id = ++contador_ids_;
+    a.nombre = "archivo_" + to_string(a.id);
+    uniform_int_distribution<long long> dist(cfg_.min_KB, cfg_.max_KB);
+    a.tam_bytes = dist(rng_) * 1024;
+
+    const Necesidad nec = calcular_necesidad(a.tam_bytes);
+    const long long requeridos = nec.datos + nec.indice;
+
+    if (requeridos > bloques_libres_) {
+        terminar(t, MotivoTermino::SIN_ESPACIO, a, nec);
+        return;
+    }
+
+    int inicio = -1;
+    if (cfg_.mecanismo == Mecanismo::CONTIGUA) {
+        inicio = buscar_first_fit(requeridos);
+        if (inicio < 0) {
+            terminar(t, MotivoTermino::FRAGMENTACION, a, nec);
+            return;
+        }
+    }
+
+    asignar(a, nec, inicio);
+
+    cout << marca(t) << " CREAR    " << a.nombre << " (" << a.tam_bytes / 1024 << " KB) -> "
+            << nec.datos << " bloques de datos";
+    if (nec.indice > 0) cout << " + " << nec.indice << " de índice";
+    cout << endl;
+    if (cfg_.mecanismo == Mecanismo::CONTIGUA) {
+        cout << "           Ubicación: inicio = " << a.primer_bloque << ", longitud = " << a.longitud
+                << " -> " << formatear_bloques(a.bloques) << endl;
+    } else if (cfg_.mecanismo == Mecanismo::ENLAZADA) {
+        cout << "           Cadena de bloques (primero = " << a.primer_bloque << ", último -> -1): "
+                << formatear_bloques(a.bloques) << endl;
+    } else {
+        cout << "           Bloques índice: " << formatear_bloques(a.bloques_indice)
+                << " | bloques de datos: " << formatear_bloques(a.bloques) << endl;
+    }
+
+    activos_.push_back(a);
+    ++creados_;
+    registrar_fragmentacion();
+}
+
+void Simulator::evento_eliminar(long long t) {
+    if (activos_.empty()) {
+        cout << marca(t) << " ELIMINAR no hay archivos activos" << endl;
+        return;
+    }
+    uniform_int_distribution<size_t> dist(0, activos_.size() - 1);
+    const size_t idx = dist(rng_);
+    const Archivo a = activos_[idx];
+
+    liberar(a);
+    activos_[idx] = activos_.back();
+    activos_.pop_back();
+    ++eliminados_;
+
+    vector<int> todos = a.bloques;
+    todos.insert(todos.end(), a.bloques_indice.begin(), a.bloques_indice.end());
+    cout << marca(t) << " ELIMINAR " << a.nombre << " (" << a.tam_bytes / 1024 << " KB) -> liberados "
+            << todos.size() << " bloques: " << formatear_bloques(todos) << endl;
+    registrar_fragmentacion();
+}
+
+void Simulator::evento_acceso(long long t) {
+    if (activos_.empty()) {
+        cout << marca(t) << " ACCESO   no hay archivos activos" << endl;
+        return;
+    }
+    uniform_int_distribution<size_t> dist_arch(0, activos_.size() - 1);
+    const Archivo& a = activos_[dist_arch(rng_)];
+    uniform_int_distribution<long long> dist_pos(0, a.tam_bytes - 1);
+    const long long pos = dist_pos(rng_);
+
+    const long long util = (cfg_.mecanismo == Mecanismo::ENLAZADA) ? bytes_bloque_ - TAM_PUNTERO : bytes_bloque_;
+    const long long lb = pos / util;
+
+    int fisico = -1;
+    long long accesos = 0;
+    string detalle;
+
+    switch (cfg_.mecanismo) {
+        case Mecanismo::CONTIGUA:
+
+            fisico = a.primer_bloque + static_cast<int>(lb);
+            accesos = 1;
+            detalle = "cálculo directo (inicio + desplazamiento)";
+            break;
+
+        case Mecanismo::ENLAZADA:
+
+            fisico = a.primer_bloque;
+            accesos = 1;
+            for (long long i = 0; i < lb; ++i) {
+                fisico = bloques_[fisico].siguiente;
+                ++accesos;
+            }
+            detalle = "se recorren " + to_string(lb + 1) + " bloques de la cadena";
+            break;
+
+        case Mecanismo::INDEXADA: {
+            const long long por_indice = punteros_por_bloque() - 1;
+            const long long n_indices = static_cast<long long>(a.bloques_indice.size());
+            const long long j = min(lb / por_indice, n_indices - 1);
+            int indice = a.primer_bloque;
+            accesos = 1;
+            for (long long i = 0; i < j; ++i) {
+                indice = bloques_[indice].siguiente;
+                ++accesos;
+            }
+            fisico = a.bloques[static_cast<size_t>(lb)];
+            ++accesos;
+            detalle = "bloque índice " + to_string(indice) + " (" + to_string(j + 1) +
+                      " índice(s) leído(s)) + 1 bloque de datos";
+            break;
+        }
+    }
+
+    accesos_total_ += accesos;
+    ++lecturas_;
+
+    cout << marca(t) << " ACCESO   " << a.nombre << " (" << a.tam_bytes / 1024 << " KB), posición lógica = "
+            << pos << " B -> bloque lógico " << lb << endl;
+    cout << "           Bloque físico: " << fisico << " | accesos a disco: " << accesos << " | " << detalle
+            << endl;
+    const InfoHuecos f = medir_fragmentacion();
+    cout << "           Fragmentación externa actual: " << f.fragmentacion << "% (huecos libres: " << f.huecos
+            << ")" << endl;
+}
+
+void Simulator::terminar(long long t, MotivoTermino motivo, const Archivo& a, const Necesidad& nec) {
+    motivo_ = motivo;
+    fallo_nombre_ = a.nombre;
+    fallo_tam_bytes_ = a.tam_bytes;
+    fallo_datos_ = nec.datos;
+    fallo_indice_ = nec.indice;
+    fallo_libres_ = bloques_libres_;
+    fallo_huecos_ = medir_fragmentacion();
+
+    cout << marca(t) << " CREAR    " << a.nombre << " (" << a.tam_bytes / 1024 << " KB) -> FALLO: ";
+    if (motivo == MotivoTermino::SIN_ESPACIO) {
+        cout << "se requieren " << nec.datos + nec.indice << " bloques y solo hay " << fallo_libres_
+                << " libres" << endl;
+    } else {
+        cout << "hay " << fallo_libres_ << " bloques libres pero el mayor hueco contiguo es de "
+                << fallo_huecos_.mayor << " (se requieren " << nec.datos << ")" << endl;
+    }
+    cout << "           Fin de la simulación." << endl;
+    detener_ = true;
+    cv_.notify_all();
+}
+
+void Simulator::imprimir_configuracion() const {
+    cout << "=== Simulador de asignación de archivos ===\n"
+            << "Mecanismo         : " << nombre_mecanismo(cfg_.mecanismo) << "\n"
+            << "Disco             : " << cfg_.disco_MB << " MB\n"
+            << "Bloque            : " << cfg_.bloque_KB << " KB (" << bytes_bloque_ << " bytes)\n"
+            << "Total de bloques  : " << total_bloques_ << "\n"
+            << "Tamaño de archivos: [" << cfg_.min_KB << " KB, " << cfg_.max_KB << " KB]\n"
+            << "Tamaño de puntero : " << TAM_PUNTERO << " bytes";
+    if (cfg_.mecanismo == Mecanismo::ENLAZADA) {
+        cout << " (datos útiles por bloque: " << bytes_bloque_ - TAM_PUNTERO << " bytes)";
+    } else if (cfg_.mecanismo == Mecanismo::INDEXADA) {
+        cout << " (punteros por bloque índice: " << punteros_por_bloque() << ")";
+    }
+    cout << "\n-------------------------------------------\n" << endl;
+}
+
+void Simulator::imprimir_estadisticas() const {
+    const InfoHuecos f = medir_fragmentacion();
+    const long long ocupados = total_bloques_ - bloques_libres_;
+    const double utilizacion = 100.0 * static_cast<double>(ocupados) / static_cast<double>(total_bloques_);
+    const double frag_prom = frag_muestras_ > 0 ? frag_suma_ / static_cast<double>(frag_muestras_) : 0.0;
+
+    cout << "\n=========== ESTADÍSTICAS FINALES ===========\n";
+    cout << "1. Motivo de término: ";
+    if (motivo_ == MotivoTermino::SIN_ESPACIO) {
+        cout << "falta de espacio total en el disco\n";
+    } else {
+        cout << "fragmentación externa (hay espacio total, pero no un hueco contiguo suficiente)\n";
+    }
+    cout << "   Archivo que no pudo asignarse: " << fallo_nombre_ << " de " << fallo_tam_bytes_ / 1024
+            << " KB (requería " << fallo_datos_ + fallo_indice_ << " bloques: " << fallo_datos_ << " de datos";
+    if (fallo_indice_ > 0) cout << " + " << fallo_indice_ << " de índice";
+    cout << "; libres: " << fallo_libres_ << ", mayor hueco contiguo: " << fallo_huecos_.mayor << ")\n";
+
+    cout << "2. Utilización del disco: " << ocupados << " / " << total_bloques_ << " bloques ocupados ("
+            << utilizacion << "%)\n";
+    cout << "3. Archivos creados: " << creados_ << " | eliminados: " << eliminados_
+            << " | activos al cierre: " << activos_.size() << "\n";
+    cout << "4. Fragmentación externa final: " << f.fragmentacion << "% (huecos libres: " << f.huecos
+            << ") | promedio registrado: " << frag_prom << "% (" << frag_muestras_ << " mediciones)\n";
+    cout << "5. Promedio de accesos a disco por lectura: ";
+    if (lecturas_ > 0) {
+        cout << static_cast<double>(accesos_total_) / static_cast<double>(lecturas_) << " (" << lecturas_
+                << " lecturas simuladas)\n";
+    } else {
+        cout << "sin datos (la simulación terminó antes de t = 30s, no hubo lecturas)\n";
+    }
+    cout << "============================================" << endl;
+}
