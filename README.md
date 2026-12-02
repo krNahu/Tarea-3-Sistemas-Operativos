@@ -74,3 +74,37 @@ creación y eliminación.
 
 Solo en la asignación **contigua** la fragmentación impide asignar un archivo. En enlazada e indexada se mide igual,
 pero cualquier bloque libre sirve, por lo que esas simulaciones terminan por falta de espacio total.
+
+### Concurrencia
+
+Hay **tres hilos** (`std::thread`): creación, eliminación y acceso. Un único `std::mutex` protege la tabla de
+bloques, los archivos activos, las estadísticas, el generador aleatorio y la salida por consola; así cada evento
+es atómico y las líneas del log no se mezclan. Cada hilo duerme con `condition_variable::wait_until` hasta su
+próximo instante, y al terminar la simulación se pone `detener_ = true` y se hace `notify_all()`, de modo que los
+hilos despiertan de inmediato y el programa los une con `join()` antes de imprimir las estadísticas.
+
+Como cada evento corre en su propio hilo, los eventos que caen en el mismo segundo (por ejemplo, en t = 30 s)
+pueden aparecer en distinto orden de una ejecución a otra.
+
+## Estadísticas finales
+
+Motivo exacto de término y tamaño del archivo que no cupo; utilización del disco; archivos creados, eliminados y
+activos; fragmentación externa final y promedio; y promedio de accesos a disco por lectura simulada.
+
+## Resultados de ejemplo
+
+Ejecuciones con disco de 2 MB (512 bloques de 4 KB) y archivos de 10 a 80 KB. Los valores cambian en cada
+ejecución porque los tamaños y las elecciones son aleatorias, pero la tendencia se mantiene.
+
+| | Contigua | Enlazada | Indexada |
+|---|---|---|---|
+| Motivo de término | Fragmentación externa | Falta de espacio total | Falta de espacio total |
+| Utilización del disco | 92,38 % | 97,85 % | 97,85 % |
+| Fragmentación externa final | 69,23 % | 0,00 % | 9,09 % |
+| Promedio de accesos por lectura | 1,00 | 6,17 | 2,00 |
+
+## Notas
+
+* El archivo que provoca el término no cuenta como "creado".
+* Si la simulación termina antes de t = 30 s (disco muy pequeño), no hay lecturas y el promedio de accesos se
+  informa como "sin datos".
