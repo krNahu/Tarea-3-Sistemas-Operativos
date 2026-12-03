@@ -3,7 +3,7 @@
 Simulador en **C++17** (Linux/UNIX) de gestión de almacenamiento secundario con tres mecanismos de asignación: contigua (First-Fit), enlazada e indexada (índices encadenados).
 
 * **Integrantes:** Jessica Aguilera, Cristóbal Araya
-* **Video de demostración:** se está editando
+* **Video de demostración:** https://drive.google.com/drive/folders/1Rs7VT791mhSNNjcqL8DfTqJTt2wJRsk1?usp=drive_link
 * **Entorno de desarrollo:** Ubuntu 24.04 (máquina virtual en VMware), g++ 13.3.0
 
 * ## Archivos utilizados
@@ -28,6 +28,10 @@ El programa pide por consola, validando cada dato (si es inválido o está fuera
 2. Tamaño de bloque (KB).
 3. Mecanismo: `1` Contigua, `2` Enlazada, `3` Indexada.
 4. Tamaño mínimo y máximo de los archivos generados (KB).
+
+Parámetros usados en el video: disco 2 MB, bloque 4 KB, archivos entre 10 y 80 KB, probando los tres mecanismos (`1`, `2` y `3`).
+
+**Opcional (solo para pruebas):** `./simulador --escala 20` acelera el reloj 20 veces. Sin el argumento corre en tiempo real.
 
 ## Cómo funciona
 
